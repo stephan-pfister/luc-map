@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>LUC Map — Robinson Projection</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #ffffff; color: #333; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; min-height: 100vh; }
+  h1 { margin: 18px 0 4px; font-size: 1.4rem; font-weight: 500; }
+  #status { margin: 8px 0; font-size: 0.9rem; color: #888; min-height: 1.2em; }
+  #map-container { width: 96vw; max-width: 1400px; position: relative; }
+  canvas#map { width: 100%; height: auto; display: block; cursor: crosshair; }
+  .legend-container { position: absolute; bottom: 80px; left: 20px; background: rgba(255,255,255,0.92); padding: 10px 14px; border-radius: 6px; border: 1px solid #ccc; }
+  .legend-title { font-size: 0.75rem; margin-bottom: 6px; color: #555; }
+  .tooltip { position: absolute; pointer-events: none; background: rgba(0,0,0,0.85); color: #fff; padding: 6px 10px; border-radius: 4px; font-size: 0.78rem; display: none; white-space: pre-line; z-index: 10; }
+</style>
+</head>
+<body>
+
+<h1>Land Use Change Map</h1>
+<div id="status">Loading...</div>
+<div id="map-container">
+  <div class="tooltip" id="tooltip"></div>
+</div>
+
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<script src="https://d3js.org/d3-geo-projection.v4.min.js"></script>
+<script src="https://unpkg.com/shpjs@4.0.4/dist/shp.min.js"></script>
+<script>
+(async function() {
+  const statusEl = document.getElementById('status');
+  const container = document.getElementById('map-container');
+  const tooltip = document.getElementById('tooltip');
+
+  // --- Load shapefile ---
+  statusEl.textContent = 'Fetching shapefile...';
+
+  let geojson;
+  try {
+    geojson = await shp(window.location.origin + '/Source_Data_Figure_1a');
+    if (!geojson || !geojson.features) throw new Error('No features');
+  } catch(e1) {
+    try {
+      geojson = await shp('Source_Data_Figure_1a');
+      if (!geojson || !geojson.features) throw new Error('No features');
+    } catch(e2) {
+      statusEl.innerHTML = 'Select all 4 shapefile files (.shp, .shx, .dbf, .prj):<br>' +
+        '<input type="file" id="filePicker" multiple accept=".shp,.shx,.dbf,.prj" style="margin-top:8px">';
+      geojson = await new Promise(resolve => {
+        document.getElementById('filePicker').addEventListener('change', async (e) => {
+          statusEl.textContent = 'Reading and parsing files...';
+          const files = Array.from(e.target.files);
+          const readFile = f => new Promise(r => {
+            const fr = new FileReader();
+            fr.onload = () => r(fr.result);
+            fr.readAsArrayBuffer(f);
+          });
+          const shpFile = files.find(f => f.name.toLowerCase().endsWith('.shp'));
+          const dbfFile = files.find(f => f.name.toLowerCase().endsWith('.dbf'));
+          if (!shpFile) { statusEl.textContent = 'No .shp file found!'; return; }
+          try {
+            const shpBuf = await readFile(shpFile);
+            const dbfBuf = dbfFile ? await readFile(dbfFile) : undefined;
+            const geometries = shp.parseShp(shpBuf);
+            const records = dbfBuf ? shp.parseDbf(dbfBuf) : [];
+            resolve({
+              type: 'FeatureCollection',
+              features: geometries.map((geom, i) => ({
+                type: 'Feature', properties: records[i] || {}, geometry: geom
+              }))
+            });
+          } catch(err) {
+            statusEl.textContent = 'Error parsing: ' + err.message;
+          }
+        });
+      });
+    }
+  }
+
+  if (!geojson || !geojson.features || geojson.features.length === 0) {
+    statusEl.textContent = 'Error: Could not parse shapefile.';
+    return;
+  }
+
+  const nFeatures = geojson.features.length;
+  statusEl.textContent = 'Loaded ' + nFeatures.toLocaleString() + ' features. Setting up map...';
+
+  // --- Detect numeric data column ---
+  const props0 = geojson.features[0].properties || {};
+  const skipCols = new Set(['fid', 'objectid', 'id', 'gid', 'shape_leng', 'shape_area']);
+  const numericCols = Object.keys(props0).filter(k =>
+    typeof props0[k] === 'number' && !skipCols.has(k.toLowerCase())
+  );
+  const colorCol = numericCols[0] || Object.keys(props0).find(k => typeof props0[k] === 'number');
+
+  // --- 9-class diverging color scale (4 neg, 1 near-zero, 4 pos) ---
+  const negColors = ['#2166ac', '#4393c3', '#92c5de', '#d1e5f0']; // dark blue -> light blue
+  const posColors = ['#fddbc7', '#f4a582', '#d6604d', '#b2182b']; // light red -> dark red
+  const zeroColor = '#888';
+
+  // Thresholds: -5e-6, -5e-7, -5e-8, -5e-9, +5e-9, +5e-8, +5e-7, +5e-6
+  function colorScale(v) {
+    if (v == null || !isFinite(v)) return '#333';
+    if (v >= -5e-9 && v <= 5e-9) return zeroColor;
+    if (v < 0) {
+      if (v <= -5e-6) return negColors[0];
+      if (v <= -5e-7) return negColors[1];
+      if (v <= -5e-8) return negColors[2];
+      return negColors[3];
+    } else {
+      if (v >= 5e-6) return posColors[3];
+      if (v >= 5e-7) return posColors[2];
+      if (v >= 5e-8) return posColors[1];
+      return posColors[0];
+    }
+  }
+
+  // --- Canvas with Robinson projection ---
+  const width = 1400;
+  const height = 700;
+  const dpr = window.devicePixelRatio || 1;
+
+  const projection = d3.geoRobinson()
+    .fitSize([width - 40, height - 40], geojson)
+    .translate([width / 2, height / 2]);
+
+  const canvas = document.createElement('canvas');
+  canvas.id = 'map';
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  canvas.style.width = width + 'px';
+  canvas.style.height = height + 'px';
+  container.insertBefore(canvas, tooltip);
+
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  const pathGen = d3.geoPath().projection(projection).context(ctx);
+
+  // Background
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+
+  // Globe outline
+  ctx.beginPath();
+  pathGen({ type: 'Sphere' });
+  ctx.fillStyle = '#F5F5F5';
+  ctx.fill();
+  ctx.save();
+  ctx.strokeStyle = '#556';
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+  ctx.restore();
+
+  // Graticule
+  const graticule = d3.geoGraticule()();
+  ctx.beginPath();
+  pathGen(graticule);
+  ctx.save();
+  ctx.strokeStyle = '#ddd';
+  ctx.lineWidth = 0.3;
+  ctx.stroke();
+  ctx.restore();
+
+  // Reset stroke so features have no border
+  ctx.strokeStyle = 'transparent';
+  ctx.lineWidth = 0;
+
+  // --- Draw features in batches ---
+  statusEl.textContent = 'Rendering ' + nFeatures.toLocaleString() + ' features...';
+  const batchSize = 5000;
+  let drawn = 0;
+
+  function drawBatch() {
+    const end = Math.min(drawn + batchSize, nFeatures);
+    for (let i = drawn; i < end; i++) {
+      const f = geojson.features[i];
+      ctx.beginPath();
+      pathGen(f);
+      if (colorCol) {
+        const v = f.properties[colorCol];
+        ctx.fillStyle = (v != null && isFinite(v)) ? colorScale(v) : '#333';
+      } else {
+        ctx.fillStyle = '#4a8';
+      }
+      ctx.fill();
+    }
+    drawn = end;
+    if (drawn < nFeatures) {
+      statusEl.textContent = 'Rendering... ' + Math.round(drawn / nFeatures * 100) + '%';
+      requestAnimationFrame(drawBatch);
+    } else {
+      // Redraw graticule on top
+      ctx.save();
+      ctx.beginPath();
+      pathGen(graticule);
+      ctx.strokeStyle = 'rgba(100,100,140,0.3)';
+      ctx.lineWidth = 0.3;
+      ctx.stroke();
+      ctx.restore();
+
+      // Globe outline on top
+      ctx.save();
+      ctx.beginPath();
+      pathGen({ type: 'Sphere' });
+      ctx.strokeStyle = '#667';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+
+      statusEl.textContent = 'Rendered ' + nFeatures.toLocaleString() + ' features' +
+        (colorCol ? ' — colored by "' + colorCol + '"' : '') + '. Hover for details.';
+      setupTooltip();
+    }
+  }
+  drawBatch();
+
+  // --- Tooltip ---
+  function setupTooltip() {
+    const bboxes = geojson.features.map(f =>
+      d3.geoPath().projection(projection).bounds(f)
+    );
+
+    canvas.addEventListener('mousemove', (event) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = (event.clientX - rect.left) * (width / rect.width);
+      const my = (event.clientY - rect.top) * (height / rect.height);
+
+      let found = null;
+      for (let i = nFeatures - 1; i >= 0; i--) {
+        const bb = bboxes[i];
+        if (!bb || !isFinite(bb[0][0])) continue;
+        if (mx >= bb[0][0] && mx <= bb[1][0] && my >= bb[0][1] && my <= bb[1][1]) {
+          found = geojson.features[i];
+          break;
+        }
+      }
+
+      if (found) {
+        const lines = Object.entries(found.properties)
+          .filter(([k]) => k !== 'geometry')
+          .map(([k, v]) => k + ': ' + (typeof v === 'number' ? v.toPrecision(4) : v))
+          .join('\n');
+        tooltip.style.display = 'block';
+        tooltip.textContent = lines;
+        tooltip.style.left = (event.clientX - container.getBoundingClientRect().left + 12) + 'px';
+        tooltip.style.top = (event.clientY - container.getBoundingClientRect().top - 10) + 'px';
+      } else {
+        tooltip.style.display = 'none';
+      }
+    });
+
+    canvas.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });
+  }
+
+  // --- Legend ---
+  if (colorCol) {
+    const boxW = 28, boxH = 14;
+    const legendDiv = document.createElement('div');
+    legendDiv.className = 'legend-container';
+
+    const legendItems = [
+      { color: negColors[0], label: '< -5e-6' },
+      { color: negColors[1], label: '-5e-6 to -5e-7' },
+      { color: negColors[2], label: '-5e-7 to -5e-8' },
+      { color: negColors[3], label: '-5e-8 to -5e-9' },
+      { color: zeroColor,    label: '\u00b15e-9 (near zero)' },
+      { color: posColors[0], label: '5e-9 to 5e-8' },
+      { color: posColors[1], label: '5e-8 to 5e-7' },
+      { color: posColors[2], label: '5e-7 to 5e-6' },
+      { color: posColors[3], label: '> 5e-6' },
+    ];
+
+    let html = '<div class="legend-title">' + colorCol + '</div>';
+    for (const item of legendItems) {
+      html += '<div style="display:flex;align-items:center;margin:2px 0">' +
+        '<span style="display:inline-block;width:' + boxW + 'px;height:' + boxH + 'px;background:' + item.color + ';border-radius:2px;margin-right:6px;flex-shrink:0"></span>' +
+        '<span style="font-size:0.65rem;color:#333">' + item.label + '</span></div>';
+    }
+    legendDiv.innerHTML = html;
+    container.appendChild(legendDiv);
+  }
+
+})();
+</script>
+</body>
+</html>
